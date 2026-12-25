@@ -11,9 +11,13 @@
 # running version untouched.
 #
 # Expects to run as root: it drops to the service account for every write to
-# the repository, and keeps root only to restart the unit. Running it directly
-# as the service account also works for a manual deploy, provided that account
-# can restart the service.
+# the repository, and keeps root only to restart the unit. Because of that, the
+# unit runs a copy installed as /usr/local/sbin/split-ticket-finder-update.sh and
+# owned by root, never this file from the checkout: the service account can
+# write there, so it could otherwise choose what root runs. Reinstall the copy
+# when this file changes, from a fresh clone and not from the checkout. Running
+# it directly as the service account also works for a manual deploy, provided
+# that account can restart the service.
 set -euo pipefail
 
 REPO_DIR=${REPO_DIR:-/opt/split-ticket-finder}
@@ -47,20 +51,29 @@ restart_service() {
     fi
 }
 
-# Every check run recorded for a commit must have finished and passed, except
-# the deploy job that is running this script. A commit with no other check runs
-# counts as not green: it means CI has not started yet, or never will, and
-# neither is evidence the code works.
+# Whether CI passed for a commit. What counts as CI is the workflow run that the
+# deploy job belongs to, found through its check suite, minus that job itself:
+# other apps and GitHub's own jobs (Dependabot's dependency graph update, for
+# one) record check runs on the same commit and are often still going when the
+# tests finish. A commit with no deploy job recorded counts as not green: its CI
+# has not finished, or never ran, and a pass from anything else says nothing
+# about the code. A run whose deploy job was skipped only counts when there is no
+# other, so running CI again on the same commit can turn a failure around.
 ci_is_green() {
     local sha=$1 body
-    if ! body=$(curl --fail --silent --show-error --max-time 30 \
+    if ! body=$(curl --fail --silent --show-error --max-time 30 --retry 3 \
         -H 'Accept: application/vnd.github+json' \
-        "https://api.github.com/repos/${API_REPO}/commits/${sha}/check-runs" 2>&1); then
-        log "Could not read check runs from the GitHub API: ${body}"
-        return 1
+        "https://api.github.com/repos/${API_REPO}/commits/${sha}/check-runs?per_page=100"); then
+        # Not a verdict, so not the quiet exit a red build gets: fail the unit,
+        # and with it the deploy job, or nobody would know to try again.
+        log "Could not read check runs from the GitHub API. Nothing deployed."
+        exit 1
     fi
 
-    printf '%s' "$body" | DEPLOY_CHECK="$DEPLOY_CHECK" python3 -c '
+    # -I keeps the working directory off Python's import path. This runs as root
+    # inside a checkout the service account can write to, so without it a
+    # json.py dropped there would be imported, and run, as root.
+    printf '%s' "$body" | DEPLOY_CHECK="$DEPLOY_CHECK" python3 -I -c '
 import json
 import os
 import sys
@@ -70,7 +83,20 @@ try:
 except ValueError:
     sys.exit(1)
 
-runs = [run for run in runs if run.get("name") != os.environ["DEPLOY_CHECK"]]
+deploy_check = os.environ["DEPLOY_CHECK"]
+
+
+def suite(run):
+    return (run.get("check_suite") or {}).get("id")
+
+
+deploys = [run for run in runs if run.get("name") == deploy_check]
+ran = [run for run in deploys if run.get("conclusion") != "skipped"]
+ci_suites = {suite(run) for run in ran or deploys}
+runs = [
+    run for run in runs
+    if suite(run) in ci_suites and run.get("name") != deploy_check
+]
 
 if not runs:
     sys.exit(1)
@@ -107,7 +133,7 @@ main() {
 
     # --ff-only so a locally diverged checkout aborts the deploy rather than
     # silently creating a merge commit on the server.
-    as_service_account git merge --ff-only "origin/${BRANCH}"
+    as_service_account git merge --ff-only "$target"
     # This project declares its dependencies in pyproject.toml and is installed
     # as a package, so the install step is the project itself rather than a
     # requirements file. --no-cache-dir because ProtectSystem=strict leaves the

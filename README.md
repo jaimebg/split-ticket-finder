@@ -474,9 +474,24 @@ of the deployment branch. It runs as a oneshot unit; install it once, alongside
 the unit above:
 
 ```bash
-sudo cp deploy/split-ticket-finder-update.service /etc/systemd/system/
+src=$(mktemp -d)
+git clone --depth 1 https://github.com/jaimebg/split-ticket-finder.git "$src"
+less "$src/deploy/update.sh"   # you are about to let root run this
+sudo install -o root -g root -m 755 "$src/deploy/update.sh" /usr/local/sbin/split-ticket-finder-update.sh
+sudo install -o root -g root -m 644 "$src/deploy/split-ticket-finder-update.service" /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
+
+The unit runs that root-owned copy, not the script in
+`/opt/split-ticket-finder`. It runs as root, and `stfbot` can write to that
+checkout: running it from there would let anyone who broke into the bot take
+over the server at the next update. That is also why the files come from a
+fresh clone. **Never install them from the checkout**, where even `git status`
+can be made to lie.
+
+The price is that a deploy doesn't update the updater: when `deploy/update.sh`
+or the unit changes, run this block again. Do it too if your unit still points
+to `/opt/split-ticket-finder/deploy/update.sh`.
 
 Each run fetches the branch and stops there unless there is something to do.
 When it finds a new commit it checks that **the commit's CI has passed**,
@@ -487,7 +502,8 @@ It is deliberately conservative and **fails closed**. An unreachable GitHub
 API, a commit with no CI results, a red build, or a checkout that has diverged
 locally all leave the running version alone rather than guessing. A run that
 finds nothing new prints nothing at all, so the journal only ever contains real
-deployments.
+deployments. An unreachable API also fails the unit, so you know to run it
+again.
 
 ```bash
 sudo systemctl start split-ticket-finder-update.service   # deploy by hand
@@ -531,7 +547,7 @@ split-ticket-finder-update.service`):
 | `RUN_AS` | Account owning the checkout | `stfbot` |
 | `API_REPO` | `owner/name` used for the CI lookup | `jaimebg/split-ticket-finder` |
 | `REQUIRE_GREEN_CI` | Set to `0` to deploy without consulting CI | `1` |
-| `DEPLOY_CHECK` | Name of the CI job that triggers the updater, skipped by the CI check | `deploy` |
+| `DEPLOY_CHECK` | Name of the CI job that triggers the updater. Its workflow is what counts as CI; the job itself is skipped | `deploy` |
 
 The updater runs as root so it can restart the unit, and drops to `RUN_AS` for
 every write to the checkout — git refuses to work in a repository owned by
