@@ -454,6 +454,7 @@ sudo python3 -m venv .venv
 sudo .venv/bin/pip install -e .
 
 sudo cp .env.example .env
+sudo chmod 600 .env
 # edit .env and drop in your BOT_TOKEN and OWNER_ID
 sudo chown -R stfbot:stfbot /opt/split-ticket-finder
 

@@ -7,7 +7,9 @@ Wants=network-online.target
 Type=simple
 User=stfbot
 WorkingDirectory=/opt/split-ticket-finder
-EnvironmentFile=/opt/split-ticket-finder/.env
+# No EnvironmentFile=: systemd would read .env as root, and this account owns
+# the directory, so it could point that name at a file only root can read. The
+# bot loads .env itself.
 ExecStart=/opt/split-ticket-finder/.venv/bin/python bot.py
 Restart=always
 RestartSec=10

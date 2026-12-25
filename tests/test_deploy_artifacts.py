@@ -64,8 +64,15 @@ def test_bot_unit_runs_the_checkout_as_the_service_account():
 
     assert service["User"] == RUN_AS
     assert service["WorkingDirectory"] == INSTALL_DIR
-    assert service["EnvironmentFile"] == f"{INSTALL_DIR}/.env"
     assert service["ExecStart"] == f"{INSTALL_DIR}/.venv/bin/python bot.py"
+
+
+def test_root_does_not_read_the_env_file_for_the_bot():
+    # systemd opens EnvironmentFile= as root. The account owns that directory,
+    # so it could swap .env for a link to another service's secrets and find
+    # them in its own environment. config.py loads the file instead.
+    assert "EnvironmentFile" not in _unit(f"{SERVICE}.service")["Service"]
+    assert "\nload_dotenv()\n" in (ROOT / "config.py").read_text()
 
 
 def test_bot_unit_can_write_its_database():
