@@ -78,11 +78,14 @@ def test_bot_unit_can_write_its_database():
     assert INSTALL_DIR in service["ReadWritePaths"].split()
 
 
-def test_update_unit_runs_the_script_from_the_checkout_it_updates():
+def test_update_unit_runs_a_copy_the_service_account_cannot_write():
     service = _unit(f"{SERVICE}-update.service")["Service"]
 
     assert service["Type"] == "oneshot"
-    assert service["ExecStart"] == f"{INSTALL_DIR}/deploy/update.sh"
+    # It runs as root. Anything under the checkout belongs to the service
+    # account, which could then rewrite what root is about to execute.
+    assert "User" not in service
+    assert service["ExecStart"] == f"/usr/local/sbin/{SERVICE}-update.sh"
     # It rewrites that checkout in place, so it needs it writable for the same
     # reason the bot unit does.
     assert INSTALL_DIR in service["ReadWritePaths"].split()
@@ -150,7 +153,10 @@ def test_deploy_job_name_is_the_check_the_updater_skips(ci_yml, update_sh):
 
 
 def _ci_is_green(tmp_path, runs) -> bool:
-    """Run update.sh's ci_is_green against a stubbed GitHub API response."""
+    """Run update.sh's ci_is_green against a stubbed GitHub API response.
+
+    It runs inside tmp_path, which stands in for the checkout.
+    """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     curl = bin_dir / "curl"
@@ -163,13 +169,19 @@ def _ci_is_green(tmp_path, runs) -> bool:
     result = subprocess.run(
         ["bash", "-c", f'{script}\nci_is_green deadbeef'],
         env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        cwd=tmp_path,
         capture_output=True,
     )
     return result.returncode == 0
 
 
-def _run(name, status="completed", conclusion="success"):
-    return {"name": name, "status": status, "conclusion": conclusion}
+def _run(name, status="completed", conclusion="success", suite=1):
+    return {
+        "name": name,
+        "status": status,
+        "conclusion": conclusion,
+        "check_suite": {"id": suite},
+    }
 
 
 @pytest.mark.parametrize(
@@ -185,6 +197,38 @@ def _run(name, status="completed", conclusion="success"):
 )
 def test_ci_is_green_ignores_only_the_running_deploy_job(tmp_path, runs, green):
     assert _ci_is_green(tmp_path, runs) is green
+
+
+@pytest.mark.parametrize(
+    ("runs", "green"),
+    [
+        ([_run("test"), _run("deploy", "in_progress", None),
+          _run("update-pip-graph", "in_progress", None, suite=2)], True),
+        ([_run("test"), _run("deploy", "in_progress", None),
+          _run("update-pip-graph", conclusion="failure", suite=2)], True),
+        ([_run("test", conclusion="failure"), _run("deploy", "in_progress", None),
+          _run("update-pip-graph", suite=2)], False),
+        ([_run("deploy", "in_progress", None), _run("update-pip-graph", suite=2)], False),
+        ([_run("test")], False),
+        ([_run("update-pip-graph", suite=2)], False),
+        ([_run("test", conclusion="failure"), _run("deploy", conclusion="skipped"),
+          _run("test", suite=3), _run("deploy", "in_progress", None, suite=3)], True),
+    ],
+    ids=["other-running", "other-failed", "tests-fail", "only-other", "no-deploy-job",
+         "ci-never-ran", "second-ci-run-passes"],
+)
+def test_ci_is_green_judges_only_the_workflow_that_deploys(tmp_path, runs, green):
+    # Dependabot's graph update starts on the same push and tends to outlive
+    # the tests. Waiting on it would silently drop the deploy.
+    assert _ci_is_green(tmp_path, runs) is green
+
+
+def test_ci_check_does_not_import_code_from_the_checkout(tmp_path):
+    # The updater runs this as root from a directory the service account owns.
+    (tmp_path / "json.py").write_text("open('imported', 'w').close()\nraise SystemExit(0)\n")
+
+    assert _ci_is_green(tmp_path, [_run("test", conclusion="failure")]) is False
+    assert not (tmp_path / "imported").exists()
 
 
 def test_env_example_parses_and_documents_the_risk_thresholds():

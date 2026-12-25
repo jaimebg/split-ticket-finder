@@ -7,8 +7,13 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 # Runs as root: it needs to restart the bot unit, and drops to the service
-# account itself for every write to the repository (see update.sh).
-ExecStart=/opt/split-ticket-finder/deploy/update.sh
+# account itself for every write to the repository (see update.sh). The script
+# is a copy owned by root, outside the checkout: the service account can write
+# to the checkout, so running it from there would let the bot become root.
+ExecStart=/usr/local/sbin/split-ticket-finder-update.sh
+# A oneshot has no limit by default, so a stalled fetch would block every later
+# deploy.
+TimeoutStartSec=10min
 
 NoNewPrivileges=true
 PrivateTmp=true
